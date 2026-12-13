@@ -77,15 +77,19 @@ const EXPECTED_TOOLS = [
   "jumbo_get_statiegeld_summary",
   "jumbo_get_stamps",
   "jumbo_get_promo_digest",
+  "jumbo_get_payment_link",
+  "jumbo_payment_status",
+  "jumbo_pay_open",
+  "jumbo_payment_wait",
   "jumbo_cache_stats",
 ];
 
 // --------------------------------------------------------------------- tools/list
 
-test("tools/list exposes all 20 tools with the expected names", async () => {
+test("tools/list exposes all 24 tools with the expected names", async () => {
   await withServer(async (c) => {
     const { tools } = await c.listTools();
-    assert.equal(tools.length, 20);
+    assert.equal(tools.length, 24);
     assert.deepEqual(tools.map((t: any) => t.name).sort(), [...EXPECTED_TOOLS].sort());
   });
 });
