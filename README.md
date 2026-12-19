@@ -200,7 +200,7 @@ family Auth0 has already invalidated.
 | `jumbo_remove_shopping_list_items` | **Write.** Remove items by id. | `item_ids` (required) |
 | `jumbo_set_shopping_list_item_completed` | **Write.** Tick an item off or back on. | `item_id`, `completed` (both required) |
 | `jumbo_set_shopping_list_active` | **Write.** Activate or deactivate the list. | `active` (required) |
-| `jumbo_search_stores` | Nearby stores by city, address or coordinates: address, distance, hours. | `query`, `latitude`, `longitude` (all optional) |
+| `jumbo_search_stores` | Nearby stores by city, address or coordinates: address, distance, hours. Returns at most `limit` stores. | `query`, `latitude`, `longitude`, `limit` (`20`, max `100`) |
 | `jumbo_search_products` | Search the catalog: prices, promotions, unit prices, links, SKUs. | `query` (required), `sort`, `limit` (`20`, max `200`) |
 | `jumbo_get_product_recommendations` | Recommendations, alternatives, cross-sells, or weekly promotions. | `sku`, `query`, `promotions_only` (`false`) |
 | `jumbo_get_promo_digest` | What's on offer among the things you actually buy (read-only). | `days` (`90`), `min_times` (`2`), `limit` (`25`), `category` |
@@ -216,8 +216,12 @@ family Auth0 has already invalidated.
 
 Jumbo's API cannot be cached at the HTTP layer, so this server keeps a
 **process-local TTL cache** in front of its single GraphQL choke point. It cuts
-request volume and speeds up repeat lookups (the promo digest alone resolves
-one receipt detail per receipt, plus a product lookup per basket term).
+request volume and speeds up repeat lookups. The promo digest, receipt search
+and statiegeld summary resolve uploaded receipts through aliased GraphQL
+batches (up to 20 receipts per request, 4 concurrent) instead of one request per
+receipt, and the digest caps its per-term product lookups at 40. The digest's
+120-200 ms spacing pause is applied to upstream requests only, so a digest that
+is answered from the cache does not sleep.
 
 **Scope:** in memory only, for the lifetime of the running MCP server process.
 Nothing is written to disk, no cache survives a restart, and entries are scoped
@@ -233,7 +237,7 @@ card number), which is why it never leaves process memory.
 | Product detail | 24 hours | A product's page is stable for a day |
 | Product search results, promo search | 30 minutes | Offer prices churn daily |
 | Promotions and customer promotions | 30 minutes | Weekly campaign, daily markdowns |
-| Closed receipt line items, order deposits | 30 days | A closed receipt is immutable |
+| Closed receipt line items (single or batched), order deposits | 30 days | A closed receipt is immutable |
 | Everything else | Never | See below |
 
 ### What is never cached

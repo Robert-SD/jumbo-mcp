@@ -213,6 +213,21 @@ test("searchReceipts: scans receipts and returns only matching items", async () 
             : ["OMSCHRIJVING", "Kaas 3,99", "Totaal 3,99"];
         return json({ data: { receipt: { receiptImage: { image: receiptDoc(lines) }, store: { name: "Jumbo" }, purchaseEndOn: "d" } } });
       }
+      case "GetDigitalReceiptBatch": {
+        const data: Record<string, any> = {};
+        for (const key of Object.keys(body.variables || {})) {
+          const lines =
+            body.variables[key] === "t1"
+              ? ["OMSCHRIJVING", "Havermelk 1,29", "Brood 1,49", "Totaal 2,78"]
+              : ["OMSCHRIJVING", "Kaas 3,99", "Totaal 3,99"];
+          data[key.replace(/^transactionId/, "r")] = {
+            receiptImage: { image: receiptDoc(lines) },
+            store: { name: "Jumbo" },
+            purchaseEndOn: "d",
+          };
+        }
+        return json({ data });
+      }
       default:
         throw new Error("unexpected " + op(body));
     }
@@ -621,6 +636,43 @@ test("getStatiegeldSummary: aggregates deposits over period and calculates net b
           },
         },
       });
+    }
+    if (body.query.includes("GetDigitalReceiptBatch")) {
+      const data: Record<string, any> = {};
+      for (const key of Object.keys(body.variables || {})) {
+        const id = body.variables[key];
+        data[key.replace(/^transactionId/, "r")] =
+          id === "r1.json"
+            ? {
+                receiptImage: {
+                  image: receiptDoc([
+                    "OMSCHRIJVING",
+                    "Melk 1,50",
+                    "Totaal 1,50",
+                    "Betaald:",
+                    "Ret emballage gekoppeld 2,50",
+                    "VISA 0,00",
+                  ]),
+                },
+                store: { storeId: "3427", name: "Jumbo A" },
+                purchaseEndOn: "2026-10-18 14:00:00",
+              }
+            : {
+                receiptImage: {
+                  image: receiptDoc([
+                    "OMSCHRIJVING",
+                    "Sap 2,00",
+                    "STATIEGELD 0,15",
+                    "Totaal 2,15",
+                    "Betaald:",
+                    "VISA 2,15",
+                  ]),
+                },
+                store: { storeId: "3427", name: "Jumbo A" },
+                purchaseEndOn: "2026-08-19 12:00:00",
+              };
+      }
+      return json({ data });
     }
     if (body.query.includes("GetDigitalReceipt")) {
       const id = body.variables.transactionId;

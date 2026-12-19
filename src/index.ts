@@ -55,9 +55,7 @@ function toolError(error: any) {
               error: "ShoppingListError",
               reason: error.reason,
               errorMessage: error.errorMessage,
-            },
-            null,
-            2
+            }
           ),
         },
       ],
@@ -159,9 +157,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                           customer_id: profile.customer_id,
                           loyalty_card: profile.loyalty_card_number,
                           points: balance.balance,
-                        },
-                        null,
-                        2
+                        }
                       ),
                     },
                   ],
@@ -182,7 +178,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(profile, null, 2),
+                      text: JSON.stringify(profile),
                     },
                   ],
                 };
@@ -211,7 +207,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(receipts, null, 2),
+                      text: JSON.stringify(receipts),
                     },
                   ],
                 };
@@ -235,7 +231,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(details, null, 2),
+                      text: JSON.stringify(details),
                     },
                   ],
                 };
@@ -264,7 +260,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(results, null, 2),
+                      text: JSON.stringify(results),
                     },
                   ],
                 };
@@ -284,7 +280,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(balance, null, 2),
+                      text: JSON.stringify(balance),
                     },
                   ],
                 };
@@ -304,7 +300,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(list, null, 2),
+                      text: JSON.stringify(list),
                     },
                   ],
                 };
@@ -314,21 +310,28 @@ export function createServer(customClient?: JumboClient): McpServer {
             });
 
   // Tool: Search Stores
-  server.registerTool("jumbo_search_stores", { title: "Search Jumbo Stores", description: "Search nearby Jumbo supermarket stores by city name, address, or geographic coordinates (latitude, longitude). Returns address, distance, opening hours, and facilities.", annotations: { readOnlyHint: true }, inputSchema: z.object({
+  server.registerTool("jumbo_search_stores", { title: "Search Jumbo Stores", description: "Search nearby Jumbo supermarket stores by city name, address, or geographic coordinates (latitude, longitude). Returns at most `limit` stores with address, distance, opening hours, and facilities.", annotations: { readOnlyHint: true }, inputSchema: z.object({
               query: z
                 .string()
                 .optional()
                 .describe("Dutch city, address, or postal code (e.g. 'Amsterdam', 'Utrecht', '1011NG')"),
               latitude: z.number().optional().describe("Optional latitude (e.g. 52.3702)"),
               longitude: z.number().optional().describe("Optional longitude (e.g. 4.8952)"),
-            }) }, async ({ query, latitude, longitude }) => {
+              limit: z
+                .number()
+                .int()
+                .min(1)
+                .max(100)
+                .default(20)
+                .describe("Maximum number of stores to return (default 20)"),
+            }) }, async ({ query, latitude, longitude, limit }) => {
               try {
-                const result = await client.searchStores({ query, latitude, longitude });
+                const result = await client.searchStores({ query, latitude, longitude, limit });
                 return {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(result, null, 2),
+                      text: JSON.stringify(result),
                     },
                   ],
                 };
@@ -366,7 +369,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(result, null, 2),
+                      text: JSON.stringify(result),
                     },
                   ],
                 };
@@ -401,7 +404,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify(result, null, 2),
+                      text: JSON.stringify(result),
                     },
                   ],
                 };
@@ -448,9 +451,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                           activated_first: result.activated,
                           added: result.added,
                           skipped: result.skipped,
-                        },
-                        null,
-                        2
+                        }
                       ),
                     },
                   ],
@@ -471,7 +472,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   content: [
                     {
                       type: "text",
-                      text: JSON.stringify({ status: "ok", is_active: isActive }, null, 2),
+                      text: JSON.stringify({ status: "ok", is_active: isActive }),
                     },
                   ],
                 };
@@ -492,7 +493,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                 const removed = await client.removeShoppingListItems(item_ids);
                 return {
                   content: [
-                    { type: "text", text: JSON.stringify({ status: "ok", removed }, null, 2) },
+                    { type: "text", text: JSON.stringify({ status: "ok", removed }) },
                   ],
                 };
               } catch (error: any) {
@@ -510,7 +511,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                 const items = await client.setShoppingListItemCompleted(item_id, completed);
                 return {
                   content: [
-                    { type: "text", text: JSON.stringify({ status: "ok", items }, null, 2) },
+                    { type: "text", text: JSON.stringify({ status: "ok", items }) },
                   ],
                 };
               } catch (error: any) {
@@ -523,7 +524,7 @@ export function createServer(customClient?: JumboClient): McpServer {
               "Uses the GraphQL ActiveBasket operation. No basket writes, no checkout, no order, no payment operations.", annotations: { readOnlyHint: true }, inputSchema: z.object({}) }, async () => {
               try {
                 const basket = await client.getBasket();
-                return { content: [{ type: "text", text: JSON.stringify(basket, null, 2) }] };
+                return { content: [{ type: "text", text: JSON.stringify(basket) }] };
               } catch (error: any) {
                 return toolError(error);
               }
@@ -536,7 +537,7 @@ export function createServer(customClient?: JumboClient): McpServer {
             }) }, async ({ order_id }) => {
               try {
                 const deposits = await client.getDeposits(order_id);
-                return { content: [{ type: "text", text: JSON.stringify(deposits, null, 2) }] };
+                return { content: [{ type: "text", text: JSON.stringify(deposits) }] };
               } catch (error: any) {
                 return toolError(error);
               }
@@ -570,7 +571,7 @@ export function createServer(customClient?: JumboClient): McpServer {
         endDate: end_date,
         maxReceipts: max_receipts,
       });
-      return { content: [{ type: "text", text: JSON.stringify(summary, null, 2) }] };
+      return { content: [{ type: "text", text: JSON.stringify(summary) }] };
     } catch (error: any) {
       return toolError(error);
     }
@@ -580,7 +581,7 @@ export function createServer(customClient?: JumboClient): McpServer {
   server.registerTool("jumbo_get_stamps", { title: "Get Jumbo Stamps", description: "Read the user's digital stamps: per-campaign stamp counts, active saving (spaar) campaigns, and the buying-stamps balance.", annotations: { readOnlyHint: true }, inputSchema: z.object({}) }, async () => {
               try {
                 const stamps = await client.getStamps();
-                return { content: [{ type: "text", text: JSON.stringify(stamps, null, 2) }] };
+                return { content: [{ type: "text", text: JSON.stringify(stamps) }] };
               } catch (error: any) {
                 return toolError(error);
               }
@@ -624,7 +625,7 @@ export function createServer(customClient?: JumboClient): McpServer {
                   limit,
                   category,
                 });
-                return { content: [{ type: "text", text: JSON.stringify(digest, null, 2) }] };
+                return { content: [{ type: "text", text: JSON.stringify(digest) }] };
               } catch (error: any) {
                 return toolError(error);
               }
@@ -633,7 +634,7 @@ export function createServer(customClient?: JumboClient): McpServer {
   server.registerTool("jumbo_cache_stats", { title: "Get Jumbo Response Cache Statistics", description: "Report the in-process caches (GraphQL responses and store geocoding): enabled state, hits, misses, hit rate, stored entries and evictions. Use to verify that cached Jumbo responses are reused instead of re-fetched.", annotations: { readOnlyHint: true }, inputSchema: z.object({}) }, async () => {
     try {
       const stats = client.cacheStats();
-      return { content: [{ type: "text", text: JSON.stringify(stats, null, 2) }] };
+      return { content: [{ type: "text", text: JSON.stringify(stats) }] };
     } catch (error: any) {
       return toolError(error);
     }

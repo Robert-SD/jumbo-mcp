@@ -8,6 +8,7 @@ import {
   refreshTokens,
 } from "./auth.js";
 import { CacheStats, TtlCache, cacheKey, combineStats } from "./cache.js";
+import { mapWithConcurrency } from "./concurrency.js";
 import {
   LoyaltyProfile,
   ReceiptDetails,
@@ -43,6 +44,17 @@ const GRAPHQL_URL = "https://www.jumbo.com/api/graphql";
  * be reached by widening the window.
  */
 const JUMBO_SEARCH_MAX_LIMIT = 200;
+
+/** Store searches return this many stores unless the caller asks for another count. */
+const STORE_SEARCH_DEFAULT_LIMIT = 20;
+
+/** Receipts resolved per aliased GraphQL request, and how many batches run at once. */
+const RECEIPT_BATCH_SIZE = 20;
+const RECEIPT_BATCH_CONCURRENCY = 4;
+
+/** Each frequent digest term costs a catalog search, so the scan is capped. */
+const DIGEST_MAX_SEARCHES = 40;
+const DIGEST_SEARCH_CONCURRENCY = 5;
 
 /**
  * Raised when a shopping-list mutation returns the `ShoppingListError` union
@@ -154,6 +166,7 @@ const OPERATION_TTL: Record<string, number> = {
   PromoDigestCustomerPromotions: CACHE_TTL.offers,
   // Immutable per-record data
   GetDigitalReceipt: CACHE_TTL.receiptDetail,
+  GetDigitalReceiptBatch: CACHE_TTL.receiptDetail,
   GetDeposits: CACHE_TTL.receiptDetail,
   // Never cached (live customer state):
   // GetProfile, GetReceiptOverview, GetBalance, GetShoppingList, GetStamps,
@@ -161,6 +174,56 @@ const OPERATION_TTL: Record<string, number> = {
 };
 
 const OPERATION_NAME_RE = /(?:query|mutation)\s+(\w+)/;
+
+/** Selection set shared by the single and batched digital-receipt documents. */
+const DIGITAL_RECEIPT_FIELDS = `
+        receiptImage {
+          image
+          type
+          receiptPoints {
+            earned
+            newBalance
+            oldBalance
+            redeemed
+          }
+        }
+        store {
+          storeId
+          name
+          location {
+            address {
+              city
+              houseNumber
+              postalCode
+              street
+            }
+          }
+        }
+        purchaseEndOn
+        receiptSource
+        customerDetails {
+          customerId
+          loyaltyCard {
+            number
+          }
+        }
+`;
+
+/**
+ * One GraphQL document that resolves several receipts via aliases, so a receipt
+ * batch costs one upstream round trip instead of one per receipt.
+ */
+function buildDigitalReceiptBatchQuery(count: number): string {
+  const indices = Array.from({ length: count }, (_, i) => i);
+  const variableDefs = indices.map((i) => `$transactionId${i}: String`).join(", ");
+  const selections = indices
+    .map(
+      (i) =>
+        `      r${i}: receipt(transactionId: $transactionId${i}) {${DIGITAL_RECEIPT_FIELDS}      }`
+    )
+    .join("\n");
+  return `query GetDigitalReceiptBatch(${variableDefs}) {\n${selections}\n    }`;
+}
 
 /**
  * Operations whose *successful* GraphQL payload can still carry a domain-level
@@ -170,6 +233,12 @@ const OPERATION_NAME_RE = /(?:query|mutation)\s+(\w+)/;
  */
 const OPERATION_CACHE_PREDICATE: Record<string, (data: any) => boolean> = {
   GetDigitalReceipt: (data) => Boolean(data?.receipt),
+  GetDigitalReceiptBatch: (data) => {
+    // Only cache a batch that resolved at least one receipt: an all-null batch
+    // may mean every id form missed, which must stay retryable.
+    if (!data || typeof data !== "object") return false;
+    return Object.values(data).some((value) => value != null);
+  },
   GetDeposits: (data) => {
     // `returnedDeposits: null` means the deposit record is not available yet,
     // not that the order returned nothing: caching it would hide deposits that
@@ -293,7 +362,8 @@ export class JumboClient {
     variables?: Record<string, any>,
     clientName: string = "JUMBO_WEB-loyalty",
     retryOn401: boolean = true,
-    accessTokenOverride?: string
+    accessTokenOverride?: string,
+    throttle: boolean = false
   ): Promise<T> {
     const operationName = OPERATION_NAME_RE.exec(query)?.[1] ?? "";
     // The kill switch is checked here, not only when the cache is built: an
@@ -301,6 +371,7 @@ export class JumboClient {
     const ttl = cachingEnabled() ? OPERATION_TTL[operationName] : undefined;
 
     if (ttl === undefined) {
+      if (throttle) await this.throttlePause();
       return await this.executeGraphqlRaw<T>(
         query,
         variables,
@@ -325,15 +396,18 @@ export class JumboClient {
     return await this.cache.wrap<T>(
       key,
       ttl,
-      () =>
-        this.executeGraphqlRaw<T>(
+      async () => {
+        // The pause paces upstream traffic only: a cache hit costs nothing.
+        if (throttle) await this.throttlePause();
+        return await this.executeGraphqlRaw<T>(
           query,
           variables,
           clientName,
           retryOn401,
           accessTokenOverride,
           authHeaders
-        ),
+        );
+      },
       OPERATION_CACHE_PREDICATE[operationName]
     );
   }
@@ -804,41 +878,13 @@ export class JumboClient {
     return out;
   }
 
-  async getReceiptDetails(transactionId: string): Promise<ReceiptDetails> {
+  async getReceiptDetails(
+    transactionId: string,
+    options: { throttle?: boolean } = {}
+  ): Promise<ReceiptDetails> {
     const q = `
     query GetDigitalReceipt($transactionId: String) {
-      receipt(transactionId: $transactionId) {
-        receiptImage {
-          image
-          type
-          receiptPoints {
-            earned
-            newBalance
-            oldBalance
-            redeemed
-          }
-        }
-        store {
-          storeId
-          name
-          location {
-            address {
-              city
-              houseNumber
-              postalCode
-              street
-            }
-          }
-        }
-        purchaseEndOn
-        receiptSource
-        customerDetails {
-          customerId
-          loyaltyCard {
-            number
-          }
-        }
-      }
+      receipt(transactionId: $transactionId) {${DIGITAL_RECEIPT_FIELDS}      }
     }
     `;
     // Try each id form the storage key can denote. A null `receipt` is the API
@@ -855,7 +901,10 @@ export class JumboClient {
       const data = await this.executeGraphql<any>(
         q,
         { transactionId: candidate.value },
-        "JUMBO_WEB-orders"
+        "JUMBO_WEB-orders",
+        true,
+        undefined,
+        options.throttle === true
       );
       if (data?.receipt) {
         receipt = data.receipt;
@@ -870,6 +919,10 @@ export class JumboClient {
       );
     }
 
+    return this.mapReceiptDetails(transactionId, receipt);
+  }
+
+  private mapReceiptDetails(transactionId: string, receipt: any): ReceiptDetails {
     const rawImage = receipt.receiptImage?.image || "{}";
     const parsed = this.parseReceiptDoc(rawImage);
 
@@ -909,6 +962,111 @@ export class JumboClient {
     };
   }
 
+  /**
+   * Resolve several receipts in one aliased GraphQL request (one alias per
+   * transaction id). Uses each id's first candidate form; the caller walks the
+   * remaining candidate forms for any alias that comes back null.
+   */
+  private async fetchReceiptDetailsBatch(
+    transactionIds: string[],
+    throttle: boolean = false
+  ): Promise<Array<ReceiptDetails | null>> {
+    if (transactionIds.length === 0) return [];
+    const variables: Record<string, string> = {};
+    transactionIds.forEach((id, index) => {
+      const first = JumboClient.receiptIdTaggedCandidates(id, this.preferredReceiptIdForm)[0];
+      variables[`transactionId${index}`] = first?.value ?? "";
+    });
+    const data = await this.executeGraphql<any>(
+      buildDigitalReceiptBatchQuery(transactionIds.length),
+      variables,
+      "JUMBO_WEB-orders",
+      true,
+      undefined,
+      throttle
+    );
+    return transactionIds.map((id, index) => {
+      const raw = data?.[`r${index}`];
+      return raw ? this.mapReceiptDetails(id, raw) : null;
+    });
+  }
+
+  /**
+   * Resolve many receipts with bounded concurrency: chunked aliased batches,
+   * then a per-receipt candidate-form walk for anything a batch could not
+   * resolve. Failures come back as null instead of aborting the whole set.
+   */
+  private async getReceiptDetailsMany(
+    transactionIds: string[],
+    throttle: boolean = false
+  ): Promise<Array<ReceiptDetails | null>> {
+    const results: Array<ReceiptDetails | null> = transactionIds.map(() => null);
+    if (transactionIds.length === 0) return results;
+    const all = transactionIds.map((_, index) => index);
+    await this.batchResolveReceipts(transactionIds, results, all, throttle);
+
+    let unresolved = all.filter((index) => !results[index]);
+    if (unresolved.length > 0) {
+      // A batch only tries each id's first candidate form. When the winning
+      // form is not that one, resolve a single receipt the full way to learn
+      // the form, re-batch the rest with it, and only then fall back per receipt.
+      const first = unresolved[0];
+      await this.walkReceiptForms(transactionIds, results, [first], throttle);
+      unresolved = unresolved.slice(1);
+      if (results[first] && this.preferredReceiptIdForm && unresolved.length > 0) {
+        await this.batchResolveReceipts(transactionIds, results, unresolved, throttle);
+        unresolved = unresolved.filter((index) => !results[index]);
+      }
+      if (unresolved.length > 0) {
+        await this.walkReceiptForms(transactionIds, results, unresolved, throttle);
+      }
+    }
+    return results;
+  }
+
+  /** Batched aliased pass over `positions`, writing hits into `results`. */
+  private async batchResolveReceipts(
+    transactionIds: string[],
+    results: Array<ReceiptDetails | null>,
+    positions: number[],
+    throttle: boolean = false
+  ): Promise<void> {
+    const chunks: number[][] = [];
+    for (let i = 0; i < positions.length; i += RECEIPT_BATCH_SIZE) {
+      chunks.push(positions.slice(i, i + RECEIPT_BATCH_SIZE));
+    }
+    await mapWithConcurrency(chunks, RECEIPT_BATCH_CONCURRENCY, async (chunk) => {
+      let resolved: Array<ReceiptDetails | null>;
+      try {
+        resolved = await this.fetchReceiptDetailsBatch(
+          chunk.map((index) => transactionIds[index]),
+          throttle
+        );
+      } catch {
+        resolved = chunk.map(() => null);
+      }
+      chunk.forEach((globalIndex, offset) => {
+        results[globalIndex] = resolved[offset];
+      });
+    });
+  }
+
+  /** Per-receipt candidate-form walk, writing hits into `results`. */
+  private async walkReceiptForms(
+    transactionIds: string[],
+    results: Array<ReceiptDetails | null>,
+    positions: number[],
+    throttle: boolean = false
+  ): Promise<void> {
+    await mapWithConcurrency(positions, RECEIPT_BATCH_CONCURRENCY, async (index) => {
+      try {
+        results[index] = await this.getReceiptDetails(transactionIds[index], { throttle });
+      } catch {
+        results[index] = null;
+      }
+    });
+  }
+
   async searchReceipts(
     query: string,
     maxReceipts: number = 10
@@ -931,23 +1089,21 @@ export class JumboClient {
     }> = [];
     const qLower = query.toLowerCase();
 
-    for (const r of overview.receipts) {
-      if (!r.transaction_id) continue;
-      try {
-        const details = await this.getReceiptDetails(r.transaction_id);
-        const matchingItems = details.items.filter((it) =>
-          it.name.toLowerCase().includes(qLower)
-        );
-        if (matchingItems.length > 0) {
-          matches.push({
-            datetime: details.datetime,
-            store: details.store,
-            transaction_id: r.transaction_id,
-            matched_items: matchingItems,
-          });
-        }
-      } catch {
-        continue;
+    const ids = overview.receipts.map((r) => r.transaction_id).filter(Boolean);
+    const detailsList = await this.getReceiptDetailsMany(ids);
+    for (let i = 0; i < ids.length; i++) {
+      const details = detailsList[i];
+      if (!details) continue;
+      const matchingItems = details.items.filter((it) =>
+        it.name.toLowerCase().includes(qLower)
+      );
+      if (matchingItems.length > 0) {
+        matches.push({
+          datetime: details.datetime,
+          store: details.store,
+          transaction_id: ids[i],
+          matched_items: matchingItems,
+        });
       }
     }
 
@@ -1164,11 +1320,13 @@ export class JumboClient {
     query?: string;
     latitude?: number;
     longitude?: number;
+    limit?: number;
   }): Promise<{
     searched_location: { latitude: string; longitude: string };
     total_found: number;
     stores: StoreInfo[];
   }> {
+    const limit = Math.max(1, Math.trunc(options?.limit ?? STORE_SEARCH_DEFAULT_LIMIT));
     const coords = await resolveCoordinates(
       options?.query,
       options?.latitude,
@@ -1215,7 +1373,7 @@ export class JumboClient {
     );
 
     const rawStores = data?.storesByCoordinates?.stores || [];
-    const stores: StoreInfo[] = rawStores.map((s: any) => ({
+    const allStores: StoreInfo[] = rawStores.map((s: any) => ({
       storeId: s.storeId,
       name: s.name,
       distanceKm: s.distance ? parseFloat(s.distance) : null,
@@ -1231,8 +1389,8 @@ export class JumboClient {
 
     return {
       searched_location: { latitude: coords.lat, longitude: coords.lon },
-      total_found: data?.storesByCoordinates?.totalCount ?? stores.length,
-      stores,
+      total_found: data?.storesByCoordinates?.totalCount ?? allStores.length,
+      stores: allStores.slice(0, limit),
     };
   }
 
@@ -1465,7 +1623,10 @@ export class JumboClient {
    * fields `SearchProductDetails` proves exist on `Product` (price, unit price,
    * promotions with validity + volume discounts) — nothing invented.
    */
-  private async searchProductForDigest(term: string): Promise<any | null> {
+  private async searchProductForDigest(
+    term: string,
+    throttle: boolean = false
+  ): Promise<any | null> {
     const q = `
     query PromoDigestSearch($input: ProductSearchInput!) {
       searchProducts(input: $input) {
@@ -1514,7 +1675,10 @@ export class JumboClient {
     const res = await this.executeGraphql<any>(
       q,
       { input: { searchType: "KEYWORD", searchTerms: term } },
-      "JUMBO_WEB-loyalty"
+      "JUMBO_WEB-loyalty",
+      true,
+      undefined,
+      throttle
     );
     let products = res?.searchProducts?.products;
     if (Array.isArray(products) && products.length > 0) {
@@ -1527,7 +1691,10 @@ export class JumboClient {
       const resFallback = await this.executeGraphql<any>(
         q,
         { input: { searchType: "KEYWORD", searchTerms: stripped } },
-        "JUMBO_WEB-loyalty"
+        "JUMBO_WEB-loyalty",
+        true,
+        undefined,
+        throttle
       );
       products = resFallback?.searchProducts?.products;
       if (Array.isArray(products) && products.length > 0) {
@@ -1630,12 +1797,11 @@ export class JumboClient {
   }
 
   /**
-   * Small jittered pause between digest API calls (120-200ms). The digest issues
-   * back-to-back requests — up to one per scanned receipt plus one search per
-   * frequent term — so this keeps the mine from hammering Jumbo's API in a burst.
-   * Timing only; results stay deterministic.
+   * Small jittered pause between bulk API calls (120-200ms). Receipt batches and
+   * digest searches issue consecutive requests, so this keeps a bulk scan from
+   * hammering Jumbo's API in a burst. Timing only; results stay deterministic.
    */
-  private async digestPause(): Promise<void> {
+  private async throttlePause(): Promise<void> {
     const ms = 120 + Math.floor(Math.random() * 80);
     await new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -1654,7 +1820,7 @@ export class JumboClient {
       minTimes?: number;
       limit?: number;
       category?: string;
-      /** Hard cap on receipt-detail fetches (one request per receipt). */
+      /** Hard cap on receipts mined from the overview. */
       maxReceipts?: number;
     } = {}
   ): Promise<PromoDigest> {
@@ -1698,14 +1864,12 @@ export class JumboClient {
 
     // ---- 2. count distinct basket terms across those receipts
     const counts = new Map<string, { display: string; n: number }>();
-    for (const r of receipts) {
-      let d: ReceiptDetails;
-      try {
-        await this.digestPause();
-        d = await this.getReceiptDetails(r.transaction_id);
-      } catch {
-        continue;
-      }
+    const detailsList = await this.getReceiptDetailsMany(
+      receipts.map((r) => r.transaction_id).filter(Boolean),
+      true
+    );
+    for (const d of detailsList) {
+      if (!d) continue;
       for (const item of d.items) {
         // Only count actual grocery items: skip discounts, bottle deposits, and non-product line items
         if (
@@ -1732,15 +1896,23 @@ export class JumboClient {
     // ---- 3. resolve each frequent term and keep the ones currently on offer
     const matched: PromoDigestEntry[] = [];
     const notMatched: string[] = [];
-    for (const f of frequent) {
-      let product: any = null;
-      try {
-        await this.digestPause();
-        product = await this.searchProductForDigest(f.display);
-      } catch {
-        product = null;
+    // Each term costs a catalog search: cap the fan-out so a long purchase
+    // history cannot issue unbounded upstream traffic.
+    const searchTargets = frequent.slice(0, DIGEST_MAX_SEARCHES);
+    const resolved = await mapWithConcurrency(
+      searchTargets,
+      DIGEST_SEARCH_CONCURRENCY,
+      async (f) => {
+        let product: any = null;
+        try {
+          product = await this.searchProductForDigest(f.display, true);
+        } catch {
+          product = null;
+        }
+        return { f, entry: this.toDigestEntry(f.display, f.n, product) };
       }
-      const entry = this.toDigestEntry(f.display, f.n, product);
+    );
+    for (const { f, entry } of resolved) {
       if (category) {
         const cat = (entry.product?.category || "").toLowerCase();
         if (!cat.includes(category)) continue; // out of the requested category
@@ -1766,7 +1938,8 @@ export class JumboClient {
     }
 
     notes.push(
-      `Resolution is one keyword search per frequent term; the top hit is used. ${frequent.length} frequent term(s) scanned.`
+      `Resolution is one keyword search per frequent term; the top hit is used. ` +
+        `${searchTargets.length} of ${frequent.length} frequent term(s) searched.`
     );
     notes.push(
       `Receipt mining is capped at the ${maxReceipts} most recent receipt(s) inside ${days} day(s).`
@@ -2093,14 +2266,10 @@ export class JumboClient {
     let tripsCharged = 0;
     const entries: StatiegeldReceiptEntry[] = [];
 
-    for (const r of matchingReceipts) {
-      if (!r.transaction_id) continue;
-      let details: ReceiptDetails;
-      try {
-        details = await this.getReceiptDetails(r.transaction_id);
-      } catch {
-        continue;
-      }
+    const ids = matchingReceipts.map((r) => r.transaction_id).filter(Boolean);
+    const detailsList = await this.getReceiptDetailsMany(ids);
+    for (const details of detailsList) {
+      if (!details) continue;
 
       const ret = details.returned_deposit ?? 0;
       const chg = details.charged_deposit ?? 0;

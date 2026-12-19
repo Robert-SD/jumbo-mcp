@@ -134,6 +134,22 @@ function defaultHandler(body: any) {
         },
       });
     }
+    case "GetDigitalReceiptBatch": {
+      const data: Record<string, any> = {};
+      for (const key of Object.keys(body.variables || {})) {
+        const lines =
+          body.variables[key] === "t1"
+            ? ["OMSCHRIJVING", "Halfvolle melk 2,19", "Bananen 1,99", "Brood 1,49", "Totaal 5,67"]
+            : ["OMSCHRIJVING", "Halfvolle melk 2,19", "Bananen 1,99", "Totaal 4,18"];
+        data[key.replace(/^transactionId/, "r")] = {
+          receiptImage: { image: receiptDoc(lines), type: "json" },
+          store: { name: "Jumbo Test" },
+          purchaseEndOn: recent(1),
+          receiptSource: "DIGITAL",
+        };
+      }
+      return json({ data });
+    }
     case "PromoDigestSearch": {
       const term = body.variables?.input?.searchTerms;
       if (term === "Halfvolle melk") {
@@ -207,13 +223,13 @@ test("digest: mines frequency, matches offers, reports was/now + validity + unit
   assert.equal(d.account_offers[0].euros_discount, 300);
 });
 
-test("digest: is read-only — only the four read operations are issued", async () => {
+test("digest: is read-only — only the read operations are issued", async () => {
   installFetch(defaultHandler);
   const client = new JumboClient();
   await client.getPromoDigest({});
   for (const o of opsSeen()) {
     assert.ok(
-      ["GetReceiptOverview", "GetDigitalReceipt", "PromoDigestSearch", "PromoDigestCustomerPromotions"].includes(o as string),
+      ["GetReceiptOverview", "GetDigitalReceipt", "GetDigitalReceiptBatch", "PromoDigestSearch", "PromoDigestCustomerPromotions"].includes(o as string),
       `unexpected op ${o}`
     );
   }
@@ -282,7 +298,12 @@ test("digest: malformed receipt image does not throw", async () => {
             })
           : json({ data: { receiptOverview: { totalResults: 1, pageSize: 25, currentPage: 1, receipts: [] } } });
       case "GetDigitalReceipt":
-        return json({ data: { receipt: { receiptImage: { image: "not-json-at-all", type: "json" }, store: { name: "Jumbo" }, purchaseEndOn: recent(1) } } });
+      case "GetDigitalReceiptBatch": {
+        const receipt = { receiptImage: { image: "not-json-at-all", type: "json" }, store: { name: "Jumbo" }, purchaseEndOn: recent(1) };
+        return op(body) === "GetDigitalReceiptBatch"
+          ? json({ data: { r0: receipt } })
+          : json({ data: { receipt } });
+      }
       case "PromoDigestCustomerPromotions":
         return json({ data: { getCustomerPromotions: [] } });
       default:
@@ -342,26 +363,27 @@ test("digest: multi-line items accumulate quantity and skip discount lines and c
         }
         return json({ data: { receiptOverview: { totalResults: 1, pageSize: 25, currentPage: 1, receipts: [] } } });
       case "GetDigitalReceipt":
-        return json({
-          data: {
-            receipt: {
-              receiptImage: {
-                image: receiptDoc([
-                  "OMSCHRIJVING",
-                  "Halfvolle melk",
-                  "  3 X 1,69                            5,07",
-                  "ACTIE MELK                           -1,00",
-                  "STATIEGELD                            0,15",
-                  "Totaal                                4,22",
-                ]),
-                type: "json",
-              },
-              store: { name: "Jumbo Test" },
-              purchaseEndOn: recent(1),
-              receiptSource: "DIGITAL",
-            },
+      case "GetDigitalReceiptBatch": {
+        const receipt = {
+          receiptImage: {
+            image: receiptDoc([
+              "OMSCHRIJVING",
+              "Halfvolle melk",
+              "  3 X 1,69                            5,07",
+              "ACTIE MELK                           -1,00",
+              "STATIEGELD                            0,15",
+              "Totaal                                4,22",
+            ]),
+            type: "json",
           },
-        });
+          store: { name: "Jumbo Test" },
+          purchaseEndOn: recent(1),
+          receiptSource: "DIGITAL",
+        };
+        return op(body) === "GetDigitalReceiptBatch"
+          ? json({ data: { r0: receipt } })
+          : json({ data: { receipt } });
+      }
       case "PromoDigestSearch": {
         const term = body.variables?.input?.searchTerms;
         if (term === "Halfvolle melk") {
@@ -406,23 +428,24 @@ test("digest: searchProductForDigest falls back to stripped store brand on 0 hit
         }
         return json({ data: { receiptOverview: { totalResults: 1, pageSize: 25, currentPage: 1, receipts: [] } } });
       case "GetDigitalReceipt":
-        return json({
-          data: {
-            receipt: {
-              receiptImage: {
-                image: receiptDoc([
-                  "OMSCHRIJVING",
-                  "JUMBOS MARGHERITA 5,99",
-                  "Totaal 5,99",
-                ]),
-                type: "json",
-              },
-              store: { name: "Jumbo Test" },
-              purchaseEndOn: recent(1),
-              receiptSource: "DIGITAL",
-            },
+      case "GetDigitalReceiptBatch": {
+        const receipt = {
+          receiptImage: {
+            image: receiptDoc([
+              "OMSCHRIJVING",
+              "JUMBOS MARGHERITA 5,99",
+              "Totaal 5,99",
+            ]),
+            type: "json",
           },
-        });
+          store: { name: "Jumbo Test" },
+          purchaseEndOn: recent(1),
+          receiptSource: "DIGITAL",
+        };
+        return op(body) === "GetDigitalReceiptBatch"
+          ? json({ data: { r0: receipt } })
+          : json({ data: { receipt } });
+      }
       case "PromoDigestSearch": {
         const term = body.variables?.input?.searchTerms;
         searchedTerms.push(term);

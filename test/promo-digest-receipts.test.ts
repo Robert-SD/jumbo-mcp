@@ -126,6 +126,13 @@ function handlerDetailResolves(body: any) {
           },
         },
       });
+    case "GetDigitalReceiptBatch": {
+      const data: Record<string, any> = {};
+      for (const key of Object.keys(body.variables || {})) {
+        data[key.replace(/^transactionId/, "r")] = DETAIL_PAYLOAD;
+      }
+      return json({ data });
+    }
     case "GetDigitalReceipt":
       return json({ data: { receipt: DETAIL_PAYLOAD } });
     case "PromoDigestSearch":
@@ -156,17 +163,26 @@ test("digest: a working receipt fetch produces distinct terms", async () => {
 });
 
 test("digest: id-form fallback keeps the receipt half alive when the key form is unknown", async () => {
+  const resolvedId = "23mg1yp18x-752e67d6-bdb8-11f1-909c-ac190a7f0000";
   installFetch((body) => {
+    if (op(body) === "GetDigitalReceiptBatch") {
+      // The batch uses each id's first candidate (the raw storage key), which
+      // the endpoint rejects -> that alias is null and the per-receipt fallback
+      // must walk the remaining forms.
+      const data: Record<string, any> = {};
+      for (const key of Object.keys(body.variables || {})) {
+        data[key.replace(/^transactionId/, "r")] =
+          body.variables[key] === resolvedId ? DETAIL_PAYLOAD : null;
+      }
+      return json({ data });
+    }
     if (op(body) === "GetDigitalReceipt") {
       // The detail endpoint rejects the full storage key but resolves on the
       // suffix-less form -- the shape bug that used to zero out the digest.
       const sent = body?.variables?.transactionId;
       return json({
         data: {
-          receipt:
-            sent === "23mg1yp18x-752e67d6-bdb8-11f1-909c-ac190a7f0000"
-              ? DETAIL_PAYLOAD
-              : null,
+          receipt: sent === resolvedId ? DETAIL_PAYLOAD : null,
         },
       });
     }
@@ -183,6 +199,13 @@ test("digest: id-form fallback keeps the receipt half alive when the key form is
 
 test("digest: every detail fetch failing is still visible as zero terms, not as a crash", async () => {
   installFetch((body) => {
+    if (op(body) === "GetDigitalReceiptBatch") {
+      const data: Record<string, any> = {};
+      for (const key of Object.keys(body.variables || {})) {
+        data[key.replace(/^transactionId/, "r")] = null;
+      }
+      return json({ data });
+    }
     if (op(body) === "GetDigitalReceipt") {
       return json({ data: { receipt: null } });
     }

@@ -309,3 +309,80 @@ test("a successful tool call flows through the real handler (add + basket)", asy
     assert.equal(b.lines[0].title, "Melk");
   });
 });
+
+// ------------------------------------------------------- payload slimming
+
+test("tool output is compact single-line JSON (no pretty-print indentation)", async () => {
+  await withServer(async (c) => {
+    const r: any = await c.callTool({ name: "jumbo_cache_stats", arguments: {} });
+    const text = textOf(r);
+    assert.equal(text.includes("\n"), false, "tool output must not be pretty-printed");
+    assert.ok(text.startsWith("{\"enabled\":"), `unexpected prefix: ${text.slice(0, 20)}`);
+    assert.equal(typeof JSON.parse(text).enabled, "boolean");
+
+    handler = (body) =>
+      op(body) === "GetStoreList"
+        ? json({
+            data: {
+              storesByCoordinates: {
+                stores: [
+                  {
+                    storeId: "1",
+                    name: "Jumbo Utrecht",
+                    distance: "1.2",
+                    location: { address: { street: "Straat", houseNumber: "1", city: "Utrecht", postalCode: "3500AA" } },
+                    openingHours: {},
+                    facilities: { locationType: "SUPERMARKET" },
+                  },
+                ],
+                totalCount: 1,
+              },
+            },
+          })
+        : json({ data: {} });
+    const s: any = await c.callTool({
+      name: "jumbo_search_stores",
+      arguments: { latitude: 52.09, longitude: 5.12 },
+    });
+    const sText = textOf(s);
+    assert.equal(sText.includes("\n"), false, "store search output must not be pretty-printed");
+    assert.equal(JSON.parse(sText).stores.length, 1);
+  });
+});
+
+test("jumbo_search_stores: limit param defaults to 20 and is forwarded", async () => {
+  await withServer(async (c) => {
+    const { tools } = await c.listTools();
+    const stores = tools.find((t: any) => t.name === "jumbo_search_stores")!.inputSchema;
+    assert.equal(stores.properties.limit.default, 20);
+    assert.equal(stores.properties.limit.maximum, 100);
+
+    calls = [];
+    handler = (body) =>
+      op(body) === "GetStoreList"
+        ? json({
+            data: {
+              storesByCoordinates: {
+                stores: Array.from({ length: 5 }, (_, i) => ({
+                  storeId: String(i),
+                  name: `Jumbo ${i}`,
+                  distance: "1.0",
+                  location: { address: { street: "S", houseNumber: "1", city: "Utrecht", postalCode: "3500AA" } },
+                  openingHours: {},
+                  facilities: { locationType: "SUPERMARKET" },
+                })),
+                totalCount: 5,
+              },
+            },
+          })
+        : json({ data: {} });
+
+    const r: any = await c.callTool({
+      name: "jumbo_search_stores",
+      arguments: { latitude: 53.21, longitude: 6.56, limit: 2 },
+    });
+    const body = JSON.parse(textOf(r));
+    assert.equal(body.stores.length, 2);
+    assert.equal(body.total_found, 5);
+  });
+});
